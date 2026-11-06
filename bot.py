@@ -767,29 +767,45 @@ async def delete_message_reliably(message, attempts: int = 5) -> bool:
 
 
 ANONYMOUS_ADMIN_BOT_ID = 1087968824       # GroupAnonymousBot: پیام ادمینِ ناشناس
-GROUP_STAFF_TTL_SECONDS = 120.0
-_group_staff_cache: dict = {}             # user_id -> (زمان، ادمین/مالک گروه است؟)
 _bot_warned_users: set = set()            # کاربرانی که فقط آیتم «ربات» برایشان مانده و هشدار گرفته‌اند
+
+# به‌جای یک get_chat_member جداگانه برای هر کاربرِ جدید (که هم مصرف اینترنت را بالا می‌برد
+# و هم قبل از تصمیم به حذف پیام، یک تماس شبکه‌ی اضافه به مسیر اضافه می‌کرد)، فقط لیست
+# ادمین‌های کل گروه یک‌جا گرفته و چند دقیقه کش می‌شود؛ چکِ هر پیام بعدش فقط یک جست‌وجوی
+# محلی در یک set است (بدون شبکه). این یعنی مسیر پیام تا رسیدن به چکِ جوین اجباری
+# (مهم‌ترین بخش) تقریباً بدون تاخیر طی می‌شود.
+GROUP_STAFF_LIST_TTL_SECONDS = 300.0
+_group_staff_ids_cache: dict = {}         # chat_id -> (زمان، {user_id, ...})
+_group_staff_refresh_lock = asyncio.Lock()
+
+
+async def _get_group_staff_ids(bot, chat_id: int) -> set:
+    now = time.monotonic()
+    hit = _group_staff_ids_cache.get(chat_id)
+    if hit and now - hit[0] < GROUP_STAFF_LIST_TTL_SECONDS:
+        return hit[1]
+    async with _group_staff_refresh_lock:
+        # اطمینان: شاید همین حین انتظار برای قفل، یک تسک دیگر تازه رفرش کرده باشد
+        hit = _group_staff_ids_cache.get(chat_id)
+        now = time.monotonic()
+        if hit and now - hit[0] < GROUP_STAFF_LIST_TTL_SECONDS:
+            return hit[1]
+        try:
+            admins = await bot.get_chat_administrators(chat_id)
+            ids = {member.user.id for member in admins}
+        except (BadRequest, Forbidden, TimedOut, NetworkError) as exc:
+            logger.warning("دریافت لیست ادمین‌های گروه ممکن نشد: %s", exc)
+            return hit[1] if hit else set()  # در صورت خطای موقت، آخرین لیست شناخته‌شده حفظ می‌شود
+        _group_staff_ids_cache[chat_id] = (now, ids)
+        return ids
 
 
 async def is_group_staff(bot, chat_id: int, user_id: int) -> bool:
-    """ادمین‌های ربات و ادمین/مالک گروه (با کش ۲ دقیقه‌ای)."""
+    """ادمین‌های ربات (بدون تماس شبکه) و ادمین/مالک گروه (یک تماس شبکه برای کل گروه هر ۵ دقیقه، نه برای هر کاربر)."""
     if is_admin(user_id) or user_id == ANONYMOUS_ADMIN_BOT_ID:
         return True
-    now = time.monotonic()
-    hit = _group_staff_cache.get(user_id)
-    if hit and now - hit[0] < GROUP_STAFF_TTL_SECONDS:
-        return hit[1]
-    try:
-        member = await bot.get_chat_member(chat_id=chat_id, user_id=user_id)
-        staff = member.status in (ChatMemberStatus.ADMINISTRATOR, ChatMemberStatus.OWNER)
-    except (BadRequest, Forbidden, TimedOut, NetworkError) as exc:
-        logger.warning("بررسی ادمین بودن کاربر %s ممکن نبود: %s", user_id, exc)
-        return False
-    if len(_group_staff_cache) > 5000:
-        _group_staff_cache.clear()
-    _group_staff_cache[user_id] = (now, staff)
-    return staff
+    staff_ids = await _get_group_staff_ids(bot, chat_id)
+    return user_id in staff_ids
 
 
 async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -929,6 +945,13 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
 
     member = cmu.new_chat_member
     user = member.user
+
+    # اگر این تغییرِ وضعیتِ ادمینیِ همان گروهِ اصلی است، لیست کش‌شده‌ی ادمین‌ها بلافاصله باطل می‌شود
+    # تا ادمین جدید/حذف‌شده بدون تاخیرِ ۵ دقیقه‌ایِ کش اعمال شود.
+    group_id = await get_group_id()
+    if group_id is not None and cmu.chat.id == group_id:
+        _group_staff_ids_cache.pop(cmu.chat.id, None)
+
     if user.is_bot:
         return
 
@@ -1399,8 +1422,9 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.edit_message_text(
             "متن فعلی هشدار عضویت (لیست موارد باقی‌مانده خودکار زیرش، داخل نقل قول، اضافه می‌شود):\n\n"
             f"<code>{html.escape(current)}</code>\n\n"
-            "متن جدید را با همان قالب‌بندی دلخواه (بولد، نقل قول، کج، زیرخط، اسپویلر و...) ارسال کنید؛ "
-            "دقیقاً همان‌طور در گروه ارسال می‌شود. متغیرها: <code>{mention}</code> یا <code>منشن_کاربر</code>",
+            "متن جدید را با همان قالب‌بندی دلخواه (بولد، نقل قول، کج، زیرخط، اسپویلر، "
+            "ایموجی پرمیوم و...) ارسال کنید؛ دقیقاً همان‌طور در گروه ارسال می‌شود. "
+            "متغیرها: <code>{mention}</code> یا <code>منشن_کاربر</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=back_kb("menu_texts"),
         )
@@ -1411,7 +1435,8 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         await query.edit_message_text(
             "متن فعلی تایید عضویت:\n\n"
             f"<code>{html.escape(current)}</code>\n\n"
-            "متن جدید را با همان قالب‌بندی دلخواه ارسال کنید؛ دقیقاً همان‌طور در گروه ارسال می‌شود. "
+            "متن جدید را با همان قالب‌بندی دلخواه (شامل ایموجی پرمیوم) ارسال کنید؛ "
+            "دقیقاً همان‌طور در گروه ارسال می‌شود. "
             "متغیرها: <code>{mention}</code> یا <code>منشن_کاربر</code>",
             parse_mode=ParseMode.HTML,
             reply_markup=back_kb("menu_texts"),
