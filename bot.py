@@ -55,6 +55,29 @@
         primary key (bot_username, user_id)
     );
 
+شمارش ممبرِ واقعی (فقط کسانی که از طریق همین ربات وارد شده‌اند) + پیام «۱ نفر عضو شد» + گزارش تصویری:
+
+    create table if not exists join_attributions (
+        item_id bigint not null,
+        user_id bigint not null,
+        warned_at timestamptz not null default now(),   -- آخرین باری که این کاربر برای این آیتم هشدار گرفت
+        joined_at timestamptz,                          -- خالی = هنوز عضو نشده؛ پر = از طریق ربات عضو شد
+        primary key (item_id, user_id)
+    );
+    create index if not exists join_attr_item_joined on join_attributions (item_id, joined_at);
+
+    create table if not exists join_notices (          -- پیام‌های «۱ نفر عضو شد» که بعد از ۳ روز پاک می‌شوند
+        id bigint generated always as identity primary key,
+        chat_id text not null,
+        message_id bigint not null,
+        delete_at timestamptz not null
+    );
+
+    alter table channels add column if not exists count_from timestamptz;          -- شروع دوره‌ی شمارش (با ثبت تعرفه ریست می‌شود)
+    alter table channels add column if not exists report_sent boolean not null default false;  -- گزارش تصویریِ پایان ارسال شده؟
+    -- فقط یک‌بار (تا آیتم‌های قدیمیِ تمام‌شده گزارش نگیرند):
+    update channels set report_sent = true where quota_done or (expires_at is not null and expires_at <= now());
+
 نکته‌ی مهم درباره‌ی آیتم از نوع «ربات»:
 دکمه‌ی ربات یک لینک مستقیم به t.me/BOT?start=... است. بررسی واقعی ممکن نیست؛
 وقتی کاربر دکمه‌ی «بررسی عضویت» را می‌زند، ورود او به همه‌ی ربات‌ها تایید و در
@@ -63,6 +86,7 @@
 
 import asyncio
 import html
+import io
 import logging
 import os
 import re
@@ -72,6 +96,8 @@ from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from aiohttp import web
+
+import report_image
 
 from supabase import create_client, Client, ClientOptions
 from postgrest import SyncPostgrestClient  # noqa: F401  (فقط برای وضوح وابستگی)
@@ -108,6 +134,13 @@ SUPABASE_KEY = os.environ.get("SUPABASE_KEY", "")
 
 # آیدی عددی ادمین‌های ربات (اجباری، چند ادمین پشتیبانی می‌شود)
 ADMIN_IDS = {8296865861, 8515862438, 8977934490}
+
+# کاربری فقط وقتی «ممبرِ جذب‌شده از ربات» حساب می‌شود که در همین بازه از زمان هشدار، عضو شود
+ATTRIBUTION_WINDOW_HOURS = 24
+JOIN_NOTICE_TTL = timedelta(days=3)         # پیام «۱ نفر عضو شد» داخل کانال/گروه این‌قدر می‌ماند
+BACKGROUND_INTERVAL_SECONDS = 30            # دوره‌ی بررسیِ پایان جوین اجباری و پاک‌کردن پیام‌های منقضی
+ATTR_COUNT_TTL_SECONDS = 20.0
+REPORT_RECIPIENT_IDS = set(ADMIN_IDS)       # گزارش تصویری برای این آیدی‌ها (مالک/ادمین‌های ربات) ارسال می‌شود
 
 DEFAULT_WARN_TEXT = "<b>کاربر {mention}\nبرای ارسال پیام باید در موارد زیر عضو شوید:</b>"
 DEFAULT_JOINED_TEXT = "<b>کاربر {mention} در همه‌ی موارد عضو شد ✅</b>"
@@ -365,6 +398,11 @@ async def set_item_expiry(item_id: int, expires_at: Optional[datetime]) -> Optio
 
     def _run():
         supabase.table("channels").update({"expires_at": value}).eq("id", item_id).execute()
+        try:
+            # فعال‌سازی دوباره = گزارش پایانِ جدید در آینده (آیتمی که تعرفه‌اش کامل شده فعال نمی‌شود، پس ریست نمی‌شود)
+            supabase.table("channels").update({"report_sent": False}).eq("id", item_id).eq("quota_done", "false").execute()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("ریست report_sent ممکن نشد (migration اجرا شده؟): %s", exc)
 
     try:
         await asyncio.to_thread(_run)
@@ -413,17 +451,28 @@ async def set_item_quota(item_id: int, limit: int, baseline: Optional[int]) -> O
     در صورت خطا متن خطا را برمی‌گرداند.
     """
     payload: dict = {"member_limit": limit, "quota_done": False}
-    if limit > 0 and baseline is not None:
-        payload["start_members"] = baseline
-        payload["peak_members"] = 0  # شروع دوره‌ی شمارش جدید؛ پیک دوره‌ی قبل اعتبار ندارد
+    if limit > 0:
+        payload["count_from"] = _iso_now()  # شمارش ممبرهای جذب‌شده از همین لحظه شروع می‌شود
+        payload["report_sent"] = False      # با تعرفه‌ی جدید، گزارش پایانِ جدید ارسال می‌شود
+        if baseline is not None:
+            payload["start_members"] = baseline
+            payload["peak_members"] = 0  # شروع دوره‌ی شمارش جدید؛ پیک دوره‌ی قبل اعتبار ندارد
 
     def _run():
-        supabase.table("channels").update(payload).eq("id", item_id).execute()
+        try:
+            supabase.table("channels").update(payload).eq("id", item_id).execute()
+        except Exception:
+            if "count_from" in payload or "report_sent" in payload:  # دیتابیس هنوز migrate نشده
+                legacy = {k: v for k, v in payload.items() if k not in ("count_from", "report_sent")}
+                supabase.table("channels").update(legacy).eq("id", item_id).execute()
+            else:
+                raise
 
     try:
         await asyncio.to_thread(_run)
         _cache_clear()
         _member_count_cache.clear()
+        _attr_count_cache.clear()
         return None
     except Exception as exc:  # noqa: BLE001
         logger.error("خطای دیتابیس هنگام ثبت تعرفه‌ی ممبر: %s", exc)
@@ -441,6 +490,9 @@ async def _mark_quota_done(item: dict) -> None:
     await asyncio.to_thread(_safe_db, _run, None)
     _cache_clear()
     logger.info("تعرفه‌ی ممبر «%s» کامل شد و از جوین اجباری کنار رفت.", item.get("title"))
+    if _quota_bot is not None:
+        task = asyncio.create_task(send_item_report(_quota_bot, item, reason="quota"))
+        task.add_done_callback(_log_task_exception)
 
 
 async def _enforce_quotas(items: list) -> None:
@@ -461,7 +513,8 @@ async def _enforce_quotas(items: list) -> None:
             return
         _quota_last_check = time.monotonic()
         counts = await asyncio.gather(
-            *(fetch_member_count(_quota_bot, it, force=True) for it in pending), return_exceptions=True
+            *(fetch_member_count(_quota_bot, it, force=(it.get("kind") == "bot")) for it in pending),
+            return_exceptions=True
         )
         for it, joined in zip(pending, counts):
             if isinstance(joined, Exception) or joined is None:
@@ -555,6 +608,153 @@ async def record_bot_start(bot_username: str, user_id: int) -> None:
         ).execute()
 
     await asyncio.to_thread(_safe_db, _run)
+
+
+# ---------------------------------------------------------------------------
+# شمارش واقعیِ ممبرهای جذب‌شده از ربات (attribution)
+# ---------------------------------------------------------------------------
+
+_attr_count_cache: dict = {}   # item_id -> (زمان، تعداد)
+_report_failed_logged: set = set()
+
+
+def _iso_now() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+async def record_warned_items(user_id: int, items: list) -> None:
+    """وقتی برای کاربر هشدار ارسال شد، آیتم‌های کانال/گروهِ باقی‌مانده برایش «در انتظار عضویتِ قابل‌شمارش» ثبت می‌شود."""
+    ids = [it["id"] for it in items if it.get("kind") != "bot"]
+    if not ids:
+        return
+    now_iso = _iso_now()
+
+    def _run():
+        existing = (
+            supabase.table("join_attributions").select("item_id,joined_at")
+            .eq("user_id", user_id).in_("item_id", ids).execute().data or []
+        )
+        known = {row["item_id"]: row for row in existing}
+        new_rows = [{"item_id": i, "user_id": user_id, "warned_at": now_iso} for i in ids if i not in known]
+        if new_rows:
+            supabase.table("join_attributions").upsert(
+                new_rows, on_conflict="item_id,user_id", ignore_duplicates=True
+            ).execute()
+        refresh = [i for i in ids if i in known and not known[i].get("joined_at")]
+        if refresh:
+            supabase.table("join_attributions").update({"warned_at": now_iso}).eq("user_id", user_id) \
+                .in_("item_id", refresh).is_("joined_at", "null").execute()
+
+    await asyncio.to_thread(_safe_db, _run)
+
+
+async def settle_join(item_id: int, user_id: int) -> bool:
+    """
+    اگر این کاربر برای این آیتم هشدار گرفته بوده (در بازه‌ی مجاز) و هنوز شمرده نشده، او را «عضوشده از طریق ربات» ثبت می‌کند.
+    فقط اولین فراخوانیِ موفق True برمی‌گرداند (یک نفر دو بار شمرده نمی‌شود، حتی با ورود/خروج مجدد).
+    """
+    now = datetime.now(timezone.utc)
+    cutoff = (now - timedelta(hours=ATTRIBUTION_WINDOW_HOURS)).isoformat()
+
+    def _run():
+        res = (
+            supabase.table("join_attributions").update({"joined_at": now.isoformat()})
+            .eq("item_id", item_id).eq("user_id", user_id)
+            .is_("joined_at", "null").gte("warned_at", cutoff).execute()
+        )
+        return bool(res.data)
+
+    counted = await asyncio.to_thread(_safe_db, _run, False)
+    if counted:
+        _attr_count_cache.pop(item_id, None)
+    return bool(counted)
+
+
+async def pending_attribution_item_ids(user_id: int) -> list:
+    cutoff = (datetime.now(timezone.utc) - timedelta(hours=ATTRIBUTION_WINDOW_HOURS)).isoformat()
+
+    def _run():
+        res = (
+            supabase.table("join_attributions").select("item_id")
+            .eq("user_id", user_id).is_("joined_at", "null").gte("warned_at", cutoff).execute()
+        )
+        return [row["item_id"] for row in (res.data or [])]
+
+    return await asyncio.to_thread(_safe_db, _run, [])
+
+
+async def count_attributed(item: dict, force: bool = False) -> int:
+    """تعداد کسانی که واقعاً از طریق ربات در این کانال/گروه عضو شده‌اند (از شروع دوره‌ی شمارش)."""
+    key = item["id"]
+    hit = _attr_count_cache.get(key)
+    if hit and not force and time.monotonic() - hit[0] < ATTR_COUNT_TTL_SECONDS:
+        return hit[1]
+    count_from = item.get("count_from")
+
+    def _run():
+        query = supabase.table("join_attributions").select("user_id", count="exact").eq("item_id", key)
+        query = query.gte("joined_at", count_from) if count_from else query.not_.is_("joined_at", "null")
+        res = query.limit(1).execute()
+        return res.count or 0
+
+    count = await asyncio.to_thread(_safe_db, _run, None)
+    if count is None:
+        return hit[1] if hit else 0
+    _attr_count_cache[key] = (time.monotonic(), count)
+    return count
+
+
+async def add_join_notice(chat_id, message_id: int) -> None:
+    row = {
+        "chat_id": str(chat_id),
+        "message_id": message_id,
+        "delete_at": (datetime.now(timezone.utc) + JOIN_NOTICE_TTL).isoformat(),
+    }
+    await asyncio.to_thread(_safe_db, lambda: supabase.table("join_notices").insert(row).execute())
+
+
+async def fetch_due_join_notices(limit: int = 50) -> list:
+    def _run():
+        res = (
+            supabase.table("join_notices").select("*")
+            .lte("delete_at", _iso_now()).order("delete_at").limit(limit).execute()
+        )
+        return res.data or []
+
+    return await asyncio.to_thread(_safe_db, _run, [])
+
+
+async def drop_join_notice(notice_id: int) -> None:
+    await asyncio.to_thread(_safe_db, lambda: supabase.table("join_notices").delete().eq("id", notice_id).execute())
+
+
+async def claim_report(item_id: int) -> bool:
+    """ادعای اتمیکِ «گزارش این آیتم را من می‌فرستم»؛ فقط یک نفر/تسک موفق می‌شود."""
+
+    def _run():
+        res = (
+            supabase.table("channels").update({"report_sent": True})
+            .eq("id", item_id).eq("report_sent", "false").execute()
+        )
+        return bool(res.data)
+
+    try:
+        ok = await asyncio.to_thread(_run)
+    except Exception as exc:  # noqa: BLE001
+        if item_id not in _report_failed_logged:
+            _report_failed_logged.add(item_id)
+            logger.error("ثبت report_sent ممکن نشد (ستون report_sent ساخته شده؟): %s", exc)
+        return False
+    if ok:
+        _cache_clear()
+    return ok
+
+
+async def release_report(item_id: int) -> None:
+    await asyncio.to_thread(
+        _safe_db, lambda: supabase.table("channels").update({"report_sent": False}).eq("id", item_id).execute()
+    )
+    _cache_clear()
 
 
 # ---------------------------------------------------------------------------
@@ -889,6 +1089,7 @@ async def on_group_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -
                 return
         if warn_msg is None:
             return
+        await record_warned_items(user.id, missing)  # از این لحظه ورودِ او به این موارد «از طریق ربات» حساب می‌شود
         if bot_only_missing:
             if len(_bot_warned_users) > 5000:
                 _bot_warned_users.clear()
@@ -958,21 +1159,36 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
     global _quota_last_check
     chat_key = str(cmu.chat.id)
     # آیتم ممکن است با همین ورود به سقف تعرفه برسد و از list_items بیرون برود؛ پس اول روی همه‌ی آیتم‌ها چک می‌کنیم
-    if not any(it.get("kind") != "bot" and str(it["chat_id"]) == chat_key for it in await list_all_items()):
+    chat_items = [
+        it for it in await list_all_items()
+        if it.get("kind") != "bot" and str(it["chat_id"]) == chat_key
+    ]
+    if not chat_items:
         return
-
-    _quota_last_check = 0.0  # با هر ورود جدید، بررسی تعرفه بلافاصله انجام شود
-    items = await list_items()
-
-    _membership_cache.pop(user.id, None)
 
     joined = member.status in (
         ChatMemberStatus.MEMBER,
         ChatMemberStatus.ADMINISTRATOR,
         ChatMemberStatus.OWNER,
     ) or (member.status == ChatMemberStatus.RESTRICTED and getattr(member, "is_member", False))
+
+    # شمارش واقعی: فقط اگر همین ربات برای این کاربر هشدارِ این آیتم را فرستاده بود، او «جذب‌شده از ربات» حساب می‌شود
+    counted_items = []
+    if joined:
+        for it in chat_items:
+            if await settle_join(it["id"], user.id):
+                counted_items.append(it)
+
+    _quota_last_check = 0.0  # با هر ورود جدید، بررسی تعرفه بلافاصله انجام شود
+    items = await list_items()
+
+    _membership_cache.pop(user.id, None)
+
     if not joined:
         return
+
+    for it in counted_items:
+        _spawn_join_notice(context.bot, it)
 
     async with _get_warn_lock(user.id):
         real_items = [it for it in items if it.get("kind") != "bot"]
@@ -1008,6 +1224,12 @@ async def on_check_membership(update: Update, context: ContextTypes.DEFAULT_TYPE
 
     if not await _guard_button_owner(query, query.data.rpartition("_")[2]):
         return
+
+    try:
+        # اگر رویداد chat_member نرسیده بود (مثلاً ربات ادمین نبود)، ورودِ این کاربر همین‌جا شمرده می‌شود
+        await settle_pending_for_user(context.bot, user.id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("ثبت ورودِ کاربر در بررسی دستی ناموفق بود: %s", exc)
 
     try:
         # ربات‌ها بررسی ندارند: زدن دکمه‌ی «بررسی عضویت» = تایید ورود به همه‌ی ربات‌ها
@@ -1137,6 +1359,10 @@ async def fetch_member_count(bot, item: dict, force: bool = False) -> Optional[i
     تعداد لحظه‌ایِ اعضا. خطا در دریافت تعداد زنده = None (در این حالت هم همان
     peak ذخیره‌شده را برمی‌گردانیم تا عدد به‌خاطر یک خطای موقت افت نکند).
     """
+    if item.get("kind") != "bot":
+        # شمارش واقعی: فقط کسانی که با هشدارِ همین ربات وارد شده‌اند (نه کل افزایش اعضای کانال)
+        return await count_attributed(item, force=force)
+
     key = str(item["chat_id"])
     now = time.monotonic()
     hit = _member_count_cache.get(key)
@@ -1206,10 +1432,179 @@ def build_item_manage_keyboard(item: dict, count: Optional[int] = None) -> Inlin
         [InlineKeyboardButton("✏️ تغییر لینک", callback_data=f"ch_editlink_{item['id']}", style="primary")],
         [InlineKeyboardButton(f"👥 {format_quota(item, count)}", callback_data=f"ch_count_{item['id']}", style="primary")],
         [InlineKeyboardButton("🎯 تعرفه‌ی ممبر", callback_data=f"ch_quota_{item['id']}", style="primary")],
+        [InlineKeyboardButton("🖼 گزارش تصویری", callback_data=f"ch_report_{item['id']}", style="success")],
         [InlineKeyboardButton("🗑 حذف", callback_data=f"ch_del_{item['id']}", style="danger")],
         [InlineKeyboardButton("🔙 بازگشت به لیست", callback_data="ch_list")],
     ]
     return InlineKeyboardMarkup(rows)
+
+
+JOIN_NOTICE_TEXT = "<b>1 نفر عضو شد ✅</b>"
+
+REPORT_REASON_LABEL = {
+    "quota": "تعرفه‌ی ممبر کامل شد",
+    "expired": "زمان جوین اجباری تمام شد",
+    "removed": "از جوین اجباری برداشته شد",
+}
+
+
+async def post_join_notice(bot, item: dict) -> None:
+    """داخل همان کانال/گروهی که دکمه‌اش از هشدار کم شد می‌نویسد «1 نفر عضو شد»؛ بعد از ۳ روز خودکار پاک می‌شود."""
+    for attempt in range(2):
+        try:
+            msg = await bot.send_message(chat_id=item["chat_id"], text=JOIN_NOTICE_TEXT, parse_mode=ParseMode.HTML)
+            await add_join_notice(item["chat_id"], msg.message_id)
+            return
+        except RetryAfter as exc:
+            wait = exc.retry_after
+            wait = wait.total_seconds() if hasattr(wait, "total_seconds") else float(wait)
+            await asyncio.sleep(wait + 0.2)
+        except (BadRequest, Forbidden) as exc:
+            logger.warning("ارسال پیام «۱ نفر عضو شد» در %s ممکن نشد (ربات ادمینِ ارسال پیام باشد): %s", item.get("title"), exc)
+            return
+        except (TimedOut, NetworkError) as exc:
+            logger.warning("خطای شبکه هنگام ارسال پیام عضویت: %s", exc)
+            return
+
+
+def _spawn_join_notice(bot, item: dict) -> None:
+    task = asyncio.create_task(post_join_notice(bot, item))
+    task.add_done_callback(_log_task_exception)
+
+
+async def settle_pending_for_user(bot, user_id: int) -> None:
+    ids = await pending_attribution_item_ids(user_id)
+    if not ids:
+        return
+    by_id = {it["id"]: it for it in await list_all_items()}
+    candidates = [by_id[i] for i in ids if i in by_id and by_id[i].get("kind") != "bot"]
+    if not candidates:
+        return
+    oks = await asyncio.gather(*[_check_single_item(bot, it, user_id) for it in candidates])
+    counted = False
+    for it, ok in zip(candidates, oks):
+        if ok and await settle_join(it["id"], user_id):
+            counted = True
+            _spawn_join_notice(bot, it)
+    if counted:
+        global _quota_last_check
+        _quota_last_check = 0.0
+        await list_items()  # اگر تعرفه با همین ورود کامل شد، بلافاصله اعمال شود
+
+
+async def _sweep_join_notices(bot) -> None:
+    for notice in await fetch_due_join_notices():
+        try:
+            await bot.delete_message(chat_id=notice["chat_id"], message_id=notice["message_id"])
+        except RetryAfter as exc:
+            wait = exc.retry_after
+            wait = wait.total_seconds() if hasattr(wait, "total_seconds") else float(wait)
+            await asyncio.sleep(wait + 0.2)
+            continue  # دور بعد دوباره تلاش می‌شود
+        except (TimedOut, NetworkError) as exc:
+            logger.warning("خطای شبکه هنگام حذف پیام عضویت: %s", exc)
+            continue
+        except (BadRequest, Forbidden) as exc:
+            logger.info("حذف پیام عضویت %s ممکن نشد (احتمالاً قبلاً پاک شده): %s", notice["message_id"], exc)
+        await drop_join_notice(notice["id"])
+
+
+def _item_end_reason(item: dict) -> str:
+    return "quota" if item.get("quota_done") else "expired"
+
+
+async def _sweep_finished_items(bot) -> None:
+    """آیتم‌هایی که جوین اجباری‌شان تمام شده (تعرفه یا زمان) و هنوز گزارش تصویری نگرفته‌اند."""
+    await list_items()  # اجرای بررسی تعرفه‌ها
+    for item in await list_all_items():
+        if item_is_expired(item) and not item.get("report_sent"):
+            await send_item_report(bot, item, reason=_item_end_reason(item))
+
+
+async def _background_loop(application: Application) -> None:
+    while True:
+        try:
+            await asyncio.sleep(BACKGROUND_INTERVAL_SECONDS)
+            await _sweep_join_notices(application.bot)
+            await _sweep_finished_items(application.bot)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            logger.error("خطا در حلقه‌ی پس‌زمینه: %s", exc, exc_info=exc)
+
+
+async def build_item_report_png(bot, item: dict) -> bytes:
+    kind = item.get("kind", "channel")
+    joined = await fetch_member_count(bot, item, force=True) or 0
+
+    chat_ref = f"@{item['chat_id']}" if kind == "bot" else item["chat_id"]
+    name = item["title"]
+    photo_bytes = None
+    try:
+        chat = await bot.get_chat(chat_ref)
+        name = getattr(chat, "title", None) or getattr(chat, "full_name", None) or name
+        if chat.photo is not None:
+            tg_file = await bot.get_file(chat.photo.big_file_id)
+            photo_bytes = bytes(await tg_file.download_as_bytearray())
+    except (BadRequest, Forbidden, TimedOut, NetworkError) as exc:
+        logger.warning("دریافت پروفایل «%s» برای گزارش ممکن نشد: %s", item.get("title"), exc)
+
+    before = item.get("start_members") if isinstance(item.get("start_members"), int) else None
+    after = None
+    try:
+        after = await count_bot_starts(item["chat_id"]) if kind == "bot" else await bot.get_chat_member_count(item["chat_id"])
+    except (BadRequest, Forbidden, TimedOut, NetworkError):
+        pass
+
+    return await asyncio.to_thread(report_image.render_report, name, photo_bytes, joined, before, after)
+
+
+async def send_item_report(bot, item: dict, reason: str = "expired", claim: bool = True, recipients=None) -> bool:
+    """
+    گزارش تصویری آیتم را برای مالک/ادمین‌های ربات می‌فرستد.
+    claim=True: فقط یک‌بار برای هر دوره (بعد از پایان جوین اجباری)؛ claim=False: دکمه‌ی دستی پنل.
+    """
+    if claim:
+        if not await claim_report(item["id"]):
+            return False
+        item["report_sent"] = True
+    try:
+        png = await build_item_report_png(bot, item)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("ساخت گزارش تصویری «%s» ناموفق بود: %s", item.get("title"), exc, exc_info=exc)
+        if claim:
+            await release_report(item["id"])
+            item["report_sent"] = False
+        return False
+
+    joined = await fetch_member_count(bot, item) or 0
+    caption = (
+        f"📊 <b>{html.escape(item['title'])}</b>\n"
+        f"✅ ممبر جذب‌شده از طریق ربات: <b>{joined:,}</b>\n"
+        f"🏁 {REPORT_REASON_LABEL.get(reason, REPORT_REASON_LABEL['expired'])}"
+    )
+    sent_any = False
+    for uid in (recipients if recipients is not None else REPORT_RECIPIENT_IDS):
+        try:
+            await bot.send_photo(
+                chat_id=uid, photo=io.BytesIO(png), caption=caption, parse_mode=ParseMode.HTML
+            )
+            sent_any = True
+        except RetryAfter as exc:
+            wait = exc.retry_after
+            wait = wait.total_seconds() if hasattr(wait, "total_seconds") else float(wait)
+            await asyncio.sleep(wait + 0.2)
+            try:
+                await bot.send_photo(chat_id=uid, photo=io.BytesIO(png), caption=caption, parse_mode=ParseMode.HTML)
+                sent_any = True
+            except TelegramError as exc2:
+                logger.warning("ارسال گزارش برای %s ناموفق: %s", uid, exc2)
+        except TelegramError as exc:
+            logger.warning("ارسال گزارش برای %s ناموفق (ادمین باید ربات را استارت کرده باشد): %s", uid, exc)
+    if claim and not sent_any:
+        await release_report(item["id"])
+        item["report_sent"] = False
+    return sent_any
 
 
 async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1323,7 +1718,7 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
                 f"وضعیت: {describe_item_schedule(item)}"
             )
             count = await fetch_member_count(context.bot, item)
-            text += f"\nتعداد ورودی‌ها: {format_quota(item, count)}"
+            text += f"\nتعداد ورودی‌ها (از طریق ربات): {format_quota(item, count)}"
             await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=build_item_manage_keyboard(item, count))
 
     elif data.startswith("ch_editlink_"):
@@ -1346,6 +1741,17 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         except BadRequest as exc:
             if "not modified" not in str(exc).lower():
                 raise
+
+    elif data.startswith("ch_report_"):
+        item_id = int(data.split("_")[-1])
+        item = await get_item(item_id)
+        if not item:
+            await query.edit_message_text("این آیتم دیگر وجود ندارد.", reply_markup=back_kb("ch_list"))
+            return
+        reason = _item_end_reason(item)
+        ok = await send_item_report(context.bot, item, reason=reason, claim=False, recipients={user_id})
+        if not ok:
+            await context.bot.send_message(chat_id=user_id, text="❌ ساخت یا ارسال گزارش تصویری ناموفق بود. لاگ سرور را ببینید.")
 
     elif data.startswith("ch_quota_"):
         item_id = int(data.split("_")[-1])
@@ -1400,6 +1806,10 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
 
     elif data.startswith("ch_del_"):
         item_id = int(data.split("_")[-1])
+        doomed = await get_item(item_id)
+        if doomed and not doomed.get("report_sent"):
+            # قبل از حذف، گزارش تصویریِ نهایی ساخته و ارسال می‌شود
+            await send_item_report(context.bot, doomed, reason="removed")
         removed = await remove_item_by_id(item_id)
         items = await list_all_items()
         msg = "حذف شد ✅" if removed else "حذف نشد، دوباره تلاش کنید."
@@ -2000,11 +2410,14 @@ def main() -> None:
         # پردازشگر آپدیت‌ها: چون اینجا run_polling استفاده نمی‌شود،
         # خودمان باید صف update_queue را مصرف کنیم.
         queue_task = asyncio.create_task(_process_update_queue(application))
+        background_task = asyncio.create_task(_background_loop(application))
+        background_task.add_done_callback(_log_task_exception)
         try:
             while True:
                 await asyncio.sleep(3600)
         finally:
             queue_task.cancel()
+            background_task.cancel()
             await runner.cleanup()  # اینجا _on_cleanup صدا زده می‌شود: delete_webhook()+stop()+shutdown()
 
     asyncio.run(_run_with_processor())
