@@ -1187,8 +1187,9 @@ async def on_chat_member_update(update: Update, context: ContextTypes.DEFAULT_TY
     if not joined:
         return
 
-    for it in counted_items:
-        _spawn_join_notice(context.bot, it)
+    # پیام «۱ نفر عضو شد» غیرفعال شد
+    # for it in counted_items:
+    #     _spawn_join_notice(context.bot, it)
 
     async with _get_warn_lock(user.id):
         real_items = [it for it in items if it.get("kind") != "bot"]
@@ -1485,7 +1486,7 @@ async def settle_pending_for_user(bot, user_id: int) -> None:
     for it, ok in zip(candidates, oks):
         if ok and await settle_join(it["id"], user_id):
             counted = True
-            _spawn_join_notice(bot, it)
+            # _spawn_join_notice(bot, it)  # پیام «۱ نفر عضو شد» غیرفعال شد
     if counted:
         global _quota_last_check
         _quota_last_check = 0.0
