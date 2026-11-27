@@ -1284,16 +1284,6 @@ async def on_check_membership(update: Update, context: ContextTypes.DEFAULT_TYPE
 # پنل مدیریت ادمین (پیوی ربات)
 # ---------------------------------------------------------------------------
 
-MAIN_MENU = InlineKeyboardMarkup(
-    [
-        [InlineKeyboardButton("🏠 تنظیم گروه", callback_data="menu_set_group", style="primary")],
-        [InlineKeyboardButton("📋 مدیریت آیتم‌ها", callback_data="menu_channels", style="primary")],
-        [InlineKeyboardButton("✏️ ویرایش متن‌ها", callback_data="menu_texts", style="primary")],
-        [InlineKeyboardButton("⏱ زمان حذف پیام هشدار", callback_data="menu_delete_timer", style="primary")],
-        [InlineKeyboardButton("ℹ️ وضعیت فعلی", callback_data="menu_status", style="success")],
-    ]
-)
-
 CHANNELS_MENU = InlineKeyboardMarkup(
     [
         [InlineKeyboardButton("➕ افزودن کانال/گروه", callback_data="ch_add", style="success")],
@@ -1307,7 +1297,7 @@ TEXTS_MENU = InlineKeyboardMarkup(
     [
         [InlineKeyboardButton("✏️ ویرایش متن هشدار", callback_data="txt_warn", style="primary")],
         [InlineKeyboardButton("✏️ ویرایش متن تایید عضویت", callback_data="txt_joined", style="primary")],
-        [InlineKeyboardButton("🔙 بازگشت", callback_data="menu_main")],
+        [InlineKeyboardButton("🔙 بازگشت", callback_data="st_main")],
     ]
 )
 
@@ -1522,12 +1512,25 @@ async def _sweep_finished_items(bot) -> None:
             await send_item_report(bot, item, reason=_item_end_reason(item))
 
 
+# هوک‌هایی که ماژول‌های دیگر (فروش خودکار) ثبت می‌کنند
+STARTUP_HOOKS: list = []      # async fn(application)
+SHUTDOWN_HOOKS: list = []     # async fn()
+BACKGROUND_HOOKS: list = []   # async fn(bot) — هر BACKGROUND_INTERVAL_SECONDS ثانیه
+
+
 async def _background_loop(application: Application) -> None:
     while True:
         try:
             await asyncio.sleep(BACKGROUND_INTERVAL_SECONDS)
             await _sweep_join_notices(application.bot)
             await _sweep_finished_items(application.bot)
+            for hook in BACKGROUND_HOOKS:
+                try:
+                    await hook(application.bot)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("خطا در هوک پس‌زمینه: %s", exc, exc_info=exc)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -1608,27 +1611,6 @@ async def send_item_report(bot, item: dict, reason: str = "expired", claim: bool
     return sent_any
 
 
-async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    if update.effective_chat.type != Chat.PRIVATE:
-        return
-    user = update.effective_user
-
-    # اگر یکی از ربات‌های دیگرِ همین مجموعه هستید و کاربر عادی /start زده،
-    # این خط برای خودِ همین ربات هم ثبت می‌شود (در صورتی که این ربات خودش
-    # به‌عنوان آیتم «ربات» در جای دیگری استفاده شود).
-    if user is not None and context.bot.username:
-        await record_bot_start(context.bot.username, user.id)
-
-    if not is_admin(user.id):
-        await update.message.reply_text("این ربات فقط توسط ادمین‌ها قابل مدیریت است.")
-        return
-    PENDING_ITEM_QUOTA.pop(user.id, None)
-    await update.message.reply_text(
-        "به پنل مدیریت ربات جوین اجباری خوش آمدید 👋",
-        reply_markup=MAIN_MENU,
-    )
-
-
 async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """مدیریت کلیک‌های دکمه‌های پنل ادمین در پیوی."""
     query = update.callback_query
@@ -1647,18 +1629,7 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         PENDING_ITEM_QUOTA.pop(user_id, None)
 
     if data == "menu_main":
-        await query.edit_message_text("پنل مدیریت:", reply_markup=MAIN_MENU)
-
-    elif data == "menu_set_group":
-        PENDING_GROUP_SET.add(user_id)
-        await query.edit_message_text(
-            "ربات را در گروه مورد نظر ادمین کنید.\n\n"
-            "روش مطمئن: آیدی عددی گروه را مستقیماً اینجا ارسال کنید، مثل: "
-            "<code>-1001234567890</code>\n\n"
-            "(یا پیامی که توسط «ادمین ناشناس» در گروه ارسال شده را فوروارد کنید.)",
-            parse_mode=ParseMode.HTML,
-            reply_markup=back_kb("menu_main"),
-        )
+        await query.edit_message_text("🏠 پنل مدیریت؛ از دکمه‌های پایین صفحه استفاده کنید.")
 
     elif data == "menu_channels":
         await query.edit_message_text("مدیریت آیتم‌های جوین اجباری:", reply_markup=CHANNELS_MENU)
@@ -1853,28 +1824,6 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
             reply_markup=back_kb("menu_texts"),
         )
 
-    elif data == "menu_delete_timer":
-        PENDING_DELETE_TIMER_SET.add(user_id)
-        current = await get_warn_delete_seconds()
-        await query.edit_message_text(
-            f"زمان فعلی حذف خودکار پیام هشدار جوین اجباری: <b>{current:g} ثانیه</b>\n\n"
-            "عدد جدید (ثانیه) را ارسال کنید، مثلاً <code>5</code> یا <code>10</code>.\n"
-            "برای غیرفعال‌کردن حذف خودکار، عدد <code>0</code> را ارسال کنید.",
-            parse_mode=ParseMode.HTML,
-            reply_markup=back_kb("menu_main"),
-        )
-
-    elif data == "menu_status":
-        group_id = await get_group_id()
-        items = await list_items()
-        delete_seconds = await get_warn_delete_seconds()
-        text = (
-            f"گروه فعال: <code>{group_id if group_id else 'تنظیم نشده'}</code>\n"
-            f"تعداد آیتم‌ها: {len(items)}\n"
-            f"زمان حذف پیام هشدار: {delete_seconds:g} ثانیه"
-        )
-        await query.edit_message_text(text, parse_mode=ParseMode.HTML, reply_markup=back_kb("menu_main"))
-
 
 QUOTA_PROMPT = (
     "تعداد ممبر مورد نیازِ «<b>{title}</b>» را بفرستید.\n\n"
@@ -1920,7 +1869,11 @@ def parse_chat_ref(text: str):
     if m:
         return None, text
 
-    m = re.match(r"^(?:https?://)?t\.me/([A-Za-z0-9_]{5,32})/?$", text, re.IGNORECASE)
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/c/(\d{5,})(?:/[\d/]*)?(?:\?.*)?$", text, re.IGNORECASE)
+    if m:
+        return int(f"-100{m.group(1)}"), None
+
+    m = re.match(r"^(?:https?://)?(?:t|telegram)\.me/([A-Za-z0-9_]{5,32})(?:/\d+)*/?(?:\?.*)?$", text, re.IGNORECASE)
     if m:
         return f"@{m.group(1)}", None
 
@@ -1973,8 +1926,9 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
                 chat_id = chat_full.id
             elif private_link is not None:
                 await message.reply_text(
-                    "لینک دعوت خصوصی را نمی‌توان مستقیماً resolve کرد. "
-                    "لطفاً آیدی عددی گروه را ارسال کنید یا پیامی از «ادمین ناشناس» در آن گروه را فوروارد کنید."
+                    "لینک دعوت خصوصی را تلگرام اجازه‌ی شناسایی نمی‌دهد. "
+                    "داخل خود گروه دستور /setgroup را بفرستید، یا آیدی عددی گروه را ارسال کنید، "
+                    "یا یک پیام از گروه را فوروارد کنید."
                 )
                 return
 
@@ -1998,7 +1952,7 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
                 parse_mode=ParseMode.HTML,
             )
             return
-        await message.reply_text(f"گروه با آیدی {chat_id} ثبت شد ✅", reply_markup=MAIN_MENU)
+        await message.reply_text(f"گروه با آیدی {chat_id} ثبت شد ✅")
         return
 
     # حالت: افزودن کانال/گروه
@@ -2256,7 +2210,7 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
         except ValueError:
             await message.reply_text(
                 "عدد نامعتبر است. یک عدد غیرمنفی ارسال کنید (مثلاً 5 یا 0).",
-                reply_markup=back_kb("menu_main"),
+                reply_markup=back_kb("st_main"),
             )
             return
         err = await set_warn_delete_seconds(seconds)
@@ -2264,7 +2218,7 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
             await message.reply_text(f"❌ ذخیره در دیتابیس شکست خورد:\n<code>{err}</code>", parse_mode=ParseMode.HTML)
             return
         note = "حذف خودکار غیرفعال شد." if seconds == 0 else f"پیام‌های هشدار بعد از {seconds:g} ثانیه پاک می‌شوند."
-        await message.reply_text(f"ذخیره شد ✅\n{note}", reply_markup=MAIN_MENU)
+        await message.reply_text(f"ذخیره شد ✅\n{note}")
         return
 
     # حالت: ویرایش متن‌ها
@@ -2378,18 +2332,9 @@ def main() -> None:
 
     application.add_error_handler(on_error)
 
-    application.add_handler(CommandHandler("start", start_cmd))
-    application.add_handler(ChatMemberHandler(on_chat_member_update, ChatMemberHandler.CHAT_MEMBER))
+    import panel  # ثبت هندلرها اینجا انجام می‌شود (panel خودش bot را import می‌کند؛ import تنبل از وابستگی چرخه‌ای جلوگیری می‌کند)
 
-    application.add_handler(CallbackQueryHandler(on_check_membership, pattern=r"^check_membership(_\d+)?$"))
-    application.add_handler(CallbackQueryHandler(owner_panel_router, pattern="^(menu_|ch_|txt_)"))
-
-    application.add_handler(
-        MessageHandler(filters.ChatType.GROUPS & ~filters.StatusUpdate.ALL, on_group_message)
-    )
-    application.add_handler(
-        MessageHandler(filters.ChatType.PRIVATE & filters.ALL, owner_private_message)
-    )
+    panel.register(application)
 
     web_app = web.Application()
     web_app["application"] = application
@@ -2410,6 +2355,12 @@ def main() -> None:
 
         # پردازشگر آپدیت‌ها: چون اینجا run_polling استفاده نمی‌شود،
         # خودمان باید صف update_queue را مصرف کنیم.
+        for hook in STARTUP_HOOKS:
+            try:
+                await hook(application)
+            except Exception as exc:  # noqa: BLE001
+                logger.error("خطا در هوک شروع: %s", exc, exc_info=exc)
+
         queue_task = asyncio.create_task(_process_update_queue(application))
         background_task = asyncio.create_task(_background_loop(application))
         background_task.add_done_callback(_log_task_exception)
@@ -2419,6 +2370,11 @@ def main() -> None:
         finally:
             queue_task.cancel()
             background_task.cancel()
+            for hook in SHUTDOWN_HOOKS:
+                try:
+                    await hook()
+                except Exception as exc:  # noqa: BLE001
+                    logger.error("خطا در هوک خاموشی: %s", exc, exc_info=exc)
             await runner.cleanup()  # اینجا _on_cleanup صدا زده می‌شود: delete_webhook()+stop()+shutdown()
 
     asyncio.run(_run_with_processor())
@@ -2456,4 +2412,7 @@ async def _process_update_queue(application: Application) -> None:
 
 
 if __name__ == "__main__":
-    main()
+    # اجرای مستقیم bot.py هم پشتیبانی می‌شود؛ ولی روش اصلی: python main.py
+    import main as _entry
+
+    _entry.run()
