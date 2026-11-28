@@ -197,7 +197,7 @@ RES: dict = {}      # reservation_id -> row (دقیقاً ستون‌های sale
 PAY: dict = {}      # payment_id -> row (دقیقاً ستون‌های sale_payments)
 USERS: dict = {}    # user_id -> row (دقیقاً ستون‌های sale_users)
 
-CFG: dict = {"enabled": False, "tariffs": [], "bot_tariffs": [], "card_number": "", "card_name": "", "lanes": 0}
+CFG: dict = {"enabled": False, "tariffs": [], "bot_tariffs": [], "card_number": "", "card_name": "", "lanes": 0, "tariff_photo": ""}
 
 TABLE_PK = {"sale_reservations": "id", "sale_payments": "id", "sale_users": "user_id"}
 _DIRTY: dict = {}
@@ -316,14 +316,16 @@ async def schema_error() -> Optional[str]:
 
 
 async def load_config() -> None:
-    enabled, tariffs, bot_tariffs, card, lanes = await asyncio.gather(
+    enabled, tariffs, bot_tariffs, card, lanes, photo = await asyncio.gather(
         core.get_setting("sale_enabled"),
         core.get_setting("sale_tariffs"),
         core.get_setting("sale_bot_tariffs"),
         core.get_setting("sale_card"),
         core.get_setting("sale_lanes"),
+        core.get_setting("sale_tariff_photo"),
     )
     CFG["enabled"] = enabled == "1"
+    CFG["tariff_photo"] = photo or ""
 
     def _tariffs(raw) -> list:
         try:
@@ -353,6 +355,7 @@ async def persist_config(*keys: str) -> list:
         "bot_tariffs": ("sale_bot_tariffs", json.dumps(CFG["bot_tariffs"], ensure_ascii=False)),
         "card": ("sale_card", json.dumps({"number": CFG["card_number"], "name": CFG["card_name"]}, ensure_ascii=False)),
         "lanes": ("sale_lanes", str(CFG["lanes"])),
+        "tariff_photo": ("sale_tariff_photo", CFG["tariff_photo"] or ""),
     }
     errors = []
     for key in keys:
@@ -760,6 +763,17 @@ async def buyer_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> Non
         await reply(update, "این ربات فقط توسط ادمین‌ها قابل مدیریت است.")
         return
     BUYER[user.id] = {"step": "menu"}
+    if CFG.get("tariff_photo"):
+        try:
+            await context.bot.send_photo(chat_id=user.id, photo=CFG["tariff_photo"])
+        except RetryAfter as exc:
+            await asyncio.sleep(_retry_seconds(exc) + 0.2)
+            try:
+                await context.bot.send_photo(chat_id=user.id, photo=CFG["tariff_photo"])
+            except TelegramError as exc2:
+                logger.warning("ارسال عکس تعرفه به %s ناموفق: %s", user.id, exc2)
+        except TelegramError as exc:
+            logger.warning("ارسال عکس تعرفه به %s ناموفق: %s", user.id, exc)
     await reply(update, await welcome_text(context.bot, user), reply_markup=buyer_menu_kb())
 
 
@@ -1571,6 +1585,7 @@ def sale_panel_text(schema_err: Optional[str] = None) -> str:
     if CFG["lanes"]:
         lines.append(f"🛣 لاین در هر ۲۴ ساعت: {to_fa(CFG['lanes'])}")
         lines.append("ℹ️ آیتم‌هایی که خودتان دستی اضافه می‌کنید هم از همین لاین‌ها کم می‌شود (ولی دستی همیشه قابل افزودن است).")
+    lines.append(f"🖼 عکس تعرفه: {'✅ تنظیم شده' if CFG['tariff_photo'] else '❌ ندارد'}")
     if not config_complete():
         lines.append("\n⚠️ برای شروع فروش، ابتدا «تنظیم تعرفه» را کامل کنید.")
     if schema_err:
@@ -1590,6 +1605,10 @@ def sale_panel_kb() -> InlineKeyboardMarkup:
     return InlineKeyboardMarkup(
         [
             [InlineKeyboardButton("1️⃣ تنظیم تعرفه", callback_data="sale_cfg", style="primary")],
+            [
+                InlineKeyboardButton("🛣 تغییر تعداد لاین", callback_data="sale_lanes", style="primary"),
+                InlineKeyboardButton("🖼 عکس تعرفه", callback_data="sale_photo", style="primary"),
+            ],
             [InlineKeyboardButton("📅 رزروها", callback_data="sale_list", style="primary")],
             [toggle],
             [InlineKeyboardButton("🔙 بازگشت", callback_data="st_main")],
@@ -1686,6 +1705,37 @@ async def sale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
         CFG_STATE[user_id] = {"step": "tariffs"}
         await show(TARIFF_PROMPT, _cancel_kb())
 
+    elif data == "sale_lanes":
+        CFG_STATE[user_id] = {"step": "lanes_only"}
+        current = to_fa(CFG["lanes"]) if CFG["lanes"] else "تنظیم نشده"
+        await show(
+            f"🛣 <b>تغییر تعداد لاین هر ۲۴ ساعت</b>\n\nمقدار فعلی: <b>{current}</b>\n\n"
+            f"عدد جدید را بفرستید (بین 1 تا {MAX_LANES}). مثال: <code>5</code>\n\n"
+            "رزروهای قبلی دست‌نخورده می‌مانند؛ فقط ظرفیت روزهای بعدی (و روزهای فعلی) با عدد جدید محاسبه می‌شود.",
+            _cancel_kb(),
+        )
+
+    elif data == "sale_photo":
+        CFG_STATE[user_id] = {"step": "photo"}
+        rows = [[InlineKeyboardButton("❌ انصراف", callback_data="sale_cfg_cancel", style="danger")]]
+        if CFG["tariff_photo"]:
+            rows.insert(0, [InlineKeyboardButton("🗑 حذف عکس فعلی", callback_data="sale_photo_del", style="danger")])
+        await show(
+            "🖼 <b>عکس تعرفه</b>\n\n"
+            f"وضعیت: {'✅ تنظیم شده' if CFG['tariff_photo'] else '❌ ندارد'}\n\n"
+            "عکس جدید را همین‌جا بفرستید. این عکس بعد از /start برای کاربران عادی ارسال می‌شود (قبل از پیام خوشامد).",
+            InlineKeyboardMarkup(rows),
+        )
+
+    elif data == "sale_photo_del":
+        CFG_STATE.pop(user_id, None)
+        CFG["tariff_photo"] = ""
+        errors = await persist_config("tariff_photo")
+        text = "🗑 عکس تعرفه حذف شد.\n\n" + sale_panel_text()
+        if errors:
+            text += f"\n\n❌ ذخیره در دیتابیس ناموفق بود:\n<code>{e(errors[0][:200])}</code>"
+        await show(text, sale_panel_kb())
+
     elif data == "sale_cfg_cancel":
         CFG_STATE.pop(user_id, None)
         await show("تنظیمات لغو شد.\n\n" + sale_panel_text(), sale_panel_kb())
@@ -1742,6 +1792,38 @@ async def admin_sale_message(update: Update, context: ContextTypes.DEFAULT_TYPE)
     message = update.effective_message
     text = (message.text or "").strip()
     step = state["step"]
+
+    if step == "photo":
+        file_id = None
+        if message.photo:
+            file_id = message.photo[-1].file_id
+        elif message.document and (message.document.mime_type or "").startswith("image/"):
+            file_id = message.document.file_id
+        if not file_id:
+            await reply(update, "❌ یک عکس بفرستید (نه متن).", reply_markup=_cancel_kb())
+            return True
+        CFG_STATE.pop(user_id, None)
+        CFG["tariff_photo"] = file_id
+        errors = await persist_config("tariff_photo")
+        text = "✅ <b>عکس تعرفه ثبت شد.</b> از این به بعد با /start برای کاربران ارسال می‌شود.\n\n" + sale_panel_text()
+        if errors:
+            text += f"\n\n❌ ذخیره در دیتابیس ناموفق بود (تا ری‌استارت سرور اعمال می‌ماند):\n<code>{e(errors[0][:200])}</code>"
+        await reply(update, text, reply_markup=sale_panel_kb())
+        return True
+
+    if step == "lanes_only":
+        digits = norm_digits(text).strip()
+        if not digits.isdigit() or not 1 <= int(digits) <= MAX_LANES:
+            await reply(update, f"❌ یک عدد بین 1 تا {MAX_LANES} بفرستید.", reply_markup=_cancel_kb())
+            return True
+        CFG_STATE.pop(user_id, None)
+        CFG["lanes"] = int(digits)
+        errors = await persist_config("lanes")
+        text = f"✅ <b>تعداد لاین به {to_fa(CFG['lanes'])} تغییر کرد.</b>\n\n" + sale_panel_text()
+        if errors:
+            text += f"\n\n❌ ذخیره در دیتابیس ناموفق بود (تا ری‌استارت سرور اعمال می‌ماند):\n<code>{e(errors[0][:200])}</code>"
+        await reply(update, text, reply_markup=sale_panel_kb())
+        return True
 
     if step in ("tariffs", "bot_tariffs"):
         if _is_skip(text):

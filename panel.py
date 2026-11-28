@@ -63,6 +63,10 @@ def settings_kb() -> InlineKeyboardMarkup:
         [
             [InlineKeyboardButton("✏️ ویرایش متن‌ها", callback_data="st_texts", style="primary")],
             [InlineKeyboardButton("⏱ زمان حذف هشدار پیام", callback_data="st_timer", style="primary")],
+            [
+                InlineKeyboardButton("🛣 تغییر تعداد لاین", callback_data="sale_lanes", style="primary"),
+                InlineKeyboardButton("🖼 عکس تعرفه", callback_data="sale_photo", style="primary"),
+            ],
             [InlineKeyboardButton("💰 فعال‌سازی فروش جوین اجباری خودکار", callback_data="sale_open", style="success")],
             [InlineKeyboardButton("🔙 بستن", callback_data="menu_main")],
         ]
