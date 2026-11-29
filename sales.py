@@ -47,6 +47,7 @@ logger = logging.getLogger("forcejoin_bot.sales")
 # ---------------------------------------------------------------------------
 
 TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))   # ایران از ۱۴۰۱ ساعت تابستانی ندارد
+FILL_DAYS = 30                                          # تعداد روزهای پنل «پر کردن روز» مالک
 DAYS_AHEAD = 14                                        # چند روز آینده برای رزرو نمایش داده می‌شود
 PAYMENT_HOLD = timedelta(minutes=30)                   # مدت نگه‌داشتن رزرو تا ارسال فیش
 MAX_TARIFFS = 10
@@ -197,7 +198,7 @@ RES: dict = {}      # reservation_id -> row (دقیقاً ستون‌های sale
 PAY: dict = {}      # payment_id -> row (دقیقاً ستون‌های sale_payments)
 USERS: dict = {}    # user_id -> row (دقیقاً ستون‌های sale_users)
 
-CFG: dict = {"enabled": False, "tariffs": [], "bot_tariffs": [], "card_number": "", "card_name": "", "lanes": 0, "tariff_photo": ""}
+CFG: dict = {"enabled": False, "tariffs": [], "bot_tariffs": [], "card_number": "", "card_name": "", "lanes": 0, "tariff_photo": "", "blocked_days": []}
 
 TABLE_PK = {"sale_reservations": "id", "sale_payments": "id", "sale_users": "user_id"}
 _DIRTY: dict = {}
@@ -316,14 +317,20 @@ async def schema_error() -> Optional[str]:
 
 
 async def load_config() -> None:
-    enabled, tariffs, bot_tariffs, card, lanes, photo = await asyncio.gather(
+    enabled, tariffs, bot_tariffs, card, lanes, photo, blocked = await asyncio.gather(
         core.get_setting("sale_enabled"),
         core.get_setting("sale_tariffs"),
         core.get_setting("sale_bot_tariffs"),
         core.get_setting("sale_card"),
         core.get_setting("sale_lanes"),
         core.get_setting("sale_tariff_photo"),
+        core.get_setting("sale_blocked_days"),
     )
+    try:
+        parsed_days = json.loads(blocked) if blocked else []
+        CFG["blocked_days"] = sorted({date.fromisoformat(str(d)).isoformat() for d in parsed_days})
+    except (ValueError, TypeError):
+        CFG["blocked_days"] = []
     CFG["enabled"] = enabled == "1"
     CFG["tariff_photo"] = photo or ""
 
@@ -356,6 +363,7 @@ async def persist_config(*keys: str) -> list:
         "card": ("sale_card", json.dumps({"number": CFG["card_number"], "name": CFG["card_name"]}, ensure_ascii=False)),
         "lanes": ("sale_lanes", str(CFG["lanes"])),
         "tariff_photo": ("sale_tariff_photo", CFG["tariff_photo"] or ""),
+        "blocked_days": ("sale_blocked_days", json.dumps(sorted(CFG["blocked_days"]))),
     }
     errors = []
     for key in keys:
@@ -569,12 +577,12 @@ def build_days(now: datetime, items: Optional[list]) -> list:
     for i in range(DAYS_AHEAD):
         d = today + timedelta(days=i)
         key = d.isoformat()
-        days.append((d, key, usage_for_day(key, now, items) >= lanes))
+        days.append((d, key, key in CFG["blocked_days"] or usage_for_day(key, now, items) >= lanes))
     return days
 
 
 def day_is_full(day_iso: str, now: datetime, items: Optional[list]) -> bool:
-    return usage_for_day(day_iso, now, items) >= CFG["lanes"]
+    return day_iso in CFG["blocked_days"] or usage_for_day(day_iso, now, items) >= CFG["lanes"]
 
 
 def open_hold(user_id: int, now: Optional[datetime] = None) -> Optional[dict]:
@@ -1609,7 +1617,10 @@ def sale_panel_kb() -> InlineKeyboardMarkup:
                 InlineKeyboardButton("🛣 تغییر تعداد لاین", callback_data="sale_lanes", style="primary"),
                 InlineKeyboardButton("🖼 عکس تعرفه", callback_data="sale_photo", style="primary"),
             ],
-            [InlineKeyboardButton("📅 رزروها", callback_data="sale_list", style="primary")],
+            [
+                InlineKeyboardButton("📅 رزروها", callback_data="sale_list", style="primary"),
+                InlineKeyboardButton("🗓 پر کردن روز", callback_data="sale_fill", style="primary"),
+            ],
             [toggle],
             [InlineKeyboardButton("🔙 بازگشت", callback_data="st_main")],
         ]
@@ -1651,6 +1662,35 @@ LANES_PROMPT = (
     "وقتی لاین‌ها (دستی یا خودکار) پر شوند، آن روز برای خریدار قرمز می‌شود ولی شما همچنان می‌توانید دستی اضافه کنید.\n\n"
     "مثال: <code>3</code>"
 )
+
+
+def fill_panel(now: datetime, items: Optional[list]) -> tuple:
+    """پنل «پر کردن روز» مالک: لیست روزهای ماه؛ 🔴 = پر (قفل مالک)، 🟢 = خالی."""
+    today = tehran_today(now)
+    rows, buttons = [], []
+    for i in range(FILL_DAYS):
+        d = today + timedelta(days=i)
+        key = d.isoformat()
+        blocked = key in CFG["blocked_days"]
+        sold_full = (not blocked) and CFG["lanes"] > 0 and usage_for_day(key, now, items) >= CFG["lanes"]
+        icon = "🔴" if blocked or sold_full else "🟢"
+        suffix = " 🔒" if blocked else ""
+        buttons.append(
+            InlineKeyboardButton(
+                f"{icon} {fa_date(d)} {WEEKDAYS_FA[d.weekday()]}{suffix}",
+                callback_data=f"sale_fill_{key}",
+                style="danger" if icon == "🔴" else "success",
+            )
+        )
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton("🔙 بازگشت", callback_data="sale_open")])
+    text = (
+        "🗓 <b>پر کردن روز</b>\n"
+        "روی هر روز بزنید: 🟢 خالی ← 🔴 پر (قفل مالک 🔒)، و دوباره بزنید تا خالی شود.\n"
+        "روزهای پر شده برای خریداران قرمز نمایش داده می‌شوند و قابل رزرو نیستند.\n"
+        "🔴 بدون 🔒 یعنی ظرفیتش با خرید کاربران پر شده."
+    )
+    return text, InlineKeyboardMarkup(rows)
 
 
 async def sale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
@@ -1760,6 +1800,32 @@ async def sale_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> N
             )
             return
         await show("✅ <b>تعرفه ثبت شد.</b>\n\n" + sale_panel_text(), sale_panel_kb())
+
+    elif data == "sale_fill" or re.match(r"^sale_fill_\d{4}-\d{2}-\d{2}$", data):
+        now = utcnow()
+        items = await core.list_all_items()
+        note = ""
+        if data != "sale_fill":
+            key = data[len("sale_fill_"):]
+            today = tehran_today(now)
+            try:
+                d = date.fromisoformat(key)
+            except ValueError:
+                d = None
+            if d is None or not (today <= d < today + timedelta(days=FILL_DAYS)):
+                note = "این روز معتبر نیست.\n\n"
+            elif key in CFG["blocked_days"]:
+                CFG["blocked_days"].remove(key)
+                errors = await persist_config("blocked_days")
+                note = f"🟢 {fa_day_full(key)} خالی شد.\n\n" if not errors else f"❌ ذخیره ناموفق: {e(errors[0][:150])}\n\n"
+            elif CFG["lanes"] > 0 and usage_for_day(key, now, items) >= CFG["lanes"]:
+                note = "این روز با خریدهای کاربران پر شده و نیازی به قفل ندارد.\n\n"
+            else:
+                CFG["blocked_days"] = sorted(set(CFG["blocked_days"]) | {key})
+                errors = await persist_config("blocked_days")
+                note = f"🔴 {fa_day_full(key)} کامل رزرو شد.\n\n" if not errors else f"❌ ذخیره ناموفق: {e(errors[0][:150])}\n\n"
+        text, markup = fill_panel(now, items)
+        await show(note + text, markup)
 
     elif data == "sale_list":
         rows = [r for r in RES.values() if r["status"] in OPEN_STATUSES]

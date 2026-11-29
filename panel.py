@@ -81,6 +81,7 @@ def clear_admin_pending(user_id: int) -> None:
     core.PENDING_LINK_EDIT.pop(user_id, None)
     core.PENDING_ITEM_TIME.pop(user_id, None)
     core.PENDING_ITEM_QUOTA.pop(user_id, None)
+    core.PENDING_ITEM_MODE.pop(user_id, None)
     core.PENDING_GROUP_SET.discard(user_id)
     core.PENDING_DELETE_TIMER_SET.discard(user_id)
     sales.clear_admin_state(user_id)

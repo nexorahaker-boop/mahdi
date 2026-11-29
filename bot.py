@@ -103,6 +103,8 @@ from supabase import create_client, Client, ClientOptions
 from postgrest import SyncPostgrestClient  # noqa: F401  (فقط برای وضوح وابستگی)
 
 from telegram import (
+    KeyboardButton,
+    ReplyKeyboardMarkup,
     Update,
     InlineKeyboardButton,
     InlineKeyboardMarkup,
@@ -899,6 +901,7 @@ PENDING_BOT_ADD: set = set()
 PENDING_LINK_EDIT: dict = {}
 PENDING_ITEM_TIME: dict = {}   # user_id -> item_id (منتظر مدت زمان)
 PENDING_ITEM_QUOTA: dict = {}  # user_id -> (item_id، آیا بلافاصله بعد از افزودن است؟) منتظر تعداد ممبر
+PENDING_ITEM_MODE: dict = {}   # user_id -> (item_id، مرحله: "mode" | "hours") بعد از افزودن: ممبری یا ساعتی
 PENDING_GROUP_SET: set = set()
 PENDING_DELETE_TIMER_SET: set = set()
 
@@ -1627,6 +1630,7 @@ async def owner_panel_router(update: Update, context: ContextTypes.DEFAULT_TYPE)
         PENDING_ITEM_TIME.pop(user_id, None)
     if not data.startswith("ch_quota_"):
         PENDING_ITEM_QUOTA.pop(user_id, None)
+    PENDING_ITEM_MODE.pop(user_id, None)
 
     if data == "menu_main":
         await query.edit_message_text("🏠 پنل مدیریت؛ از دکمه‌های پایین صفحه استفاده کنید.")
@@ -1834,6 +1838,61 @@ QUOTA_PROMPT = (
 )
 
 
+BTN_MODE_MEMBER = "👥 ممبری"
+BTN_MODE_HOURLY = "⏰ ساعتی"
+BTN_HOURS_24 = "🕐 ۲۴ ساعته"
+BTN_HOURS_48 = "🕑 ۴۸ ساعته"
+BTN_MODE_BACK = "🔙 بازگشت"
+HOURS_BY_BUTTON = {BTN_HOURS_24: 24, BTN_HOURS_48: 48}
+
+MODE_PROMPT = (
+    "«<b>{title}</b>» اضافه شد ✅\n\n"
+    "نوع جوین اجباری را انتخاب کنید:\n"
+    "• <b>ممبری</b>: بعد از ورود تعداد مشخصی کاربر تمام می‌شود.\n"
+    "• <b>ساعتی</b>: بعد از ۲۴ یا ۴۸ ساعت تمام می‌شود."
+)
+
+
+def mode_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(BTN_MODE_MEMBER, style="success"), KeyboardButton(BTN_MODE_HOURLY, style="primary")],
+            [KeyboardButton(BTN_MODE_BACK)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="ممبری یا ساعتی؟",
+    )
+
+
+def hours_kb() -> ReplyKeyboardMarkup:
+    return ReplyKeyboardMarkup(
+        [
+            [KeyboardButton(BTN_HOURS_24, style="success"), KeyboardButton(BTN_HOURS_48, style="success")],
+            [KeyboardButton(BTN_MODE_BACK)],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+        input_field_placeholder="مدت جوین اجباری",
+    )
+
+
+def _admin_kb() -> ReplyKeyboardMarkup:
+    import panel  # import تنبل برای جلوگیری از وابستگی چرخه‌ای
+    return panel.admin_panel_kb()
+
+
+async def ask_item_mode(message, user_id: int, item_id: int, title: str, extra: str = "") -> None:
+    """بعد از افزودن آیتم: دو دکمه‌ی reply keyboard (ممبری / ساعتی) نشان می‌دهد."""
+    PENDING_ITEM_MODE[user_id] = (item_id, "mode")
+    await message.reply_text(
+        extra + MODE_PROMPT.format(title=html.escape(title)),
+        parse_mode=ParseMode.HTML,
+        reply_markup=mode_kb(),
+        disable_web_page_preview=True,
+    )
+
+
 def parse_member_limit(text: str) -> Optional[int]:
     """عدد صحیح غیرمنفی (ارقام فارسی/عربی و جداکننده‌ی هزارگان پشتیبانی می‌شود)؛ نامعتبر = None."""
     cleaned = (text or "").translate(_PERSIAN_DIGITS).strip().replace(",", "").replace("٬", "").replace(" ", "")
@@ -1901,6 +1960,55 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
         return
 
     user_id = user.id
+
+    # حالت: انتخاب نوع (ممبری / ساعتی) بعد از افزودن آیتم
+    if user_id in PENDING_ITEM_MODE:
+        item_id, step = PENDING_ITEM_MODE[user_id]
+        text = (message.text or "").strip()
+        if text == BTN_MODE_BACK:
+            PENDING_ITEM_MODE.pop(user_id, None)
+            await message.reply_text(
+                "انتخاب نوع لغو شد؛ آیتم بدون محدودیت فعال است. از «📦 مدیریت آیتم‌ها» می‌توانید تنظیمش کنید.",
+                reply_markup=_admin_kb(),
+            )
+            return
+        item = await get_item(item_id)
+        if not item:
+            PENDING_ITEM_MODE.pop(user_id, None)
+            await message.reply_text("این آیتم دیگر وجود ندارد.", reply_markup=_admin_kb())
+            return
+        if step == "mode":
+            if text == BTN_MODE_MEMBER:
+                PENDING_ITEM_MODE.pop(user_id, None)
+                PENDING_ITEM_QUOTA[user_id] = (item_id, True)
+                await message.reply_text(
+                    f"👥 <b>ممبری</b> — تعداد ممبر مورد نیازِ «<b>{html.escape(item['title'])}</b>» را بفرستید "
+                    "(مثلاً <code>100</code>).\nبعد از ورود همین تعداد کاربر جدید، خودکار از جوین اجباری برداشته می‌شود.",
+                    parse_mode=ParseMode.HTML,
+                    reply_markup=_admin_kb(),
+                )
+            elif text == BTN_MODE_HOURLY:
+                PENDING_ITEM_MODE[user_id] = (item_id, "hours")
+                await message.reply_text("⏰ <b>ساعتی</b> — مدت را انتخاب کنید:", parse_mode=ParseMode.HTML, reply_markup=hours_kb())
+            else:
+                await message.reply_text("یکی از دکمه‌های «ممبری» یا «ساعتی» را بزنید.", reply_markup=mode_kb())
+            return
+        if step == "hours":
+            hours = HOURS_BY_BUTTON.get(text)
+            if hours is None:
+                await message.reply_text("یکی از دکمه‌های ۲۴ ساعته یا ۴۸ ساعته را بزنید.", reply_markup=hours_kb())
+                return
+            err = await set_item_expiry(item_id, datetime.now(timezone.utc) + timedelta(hours=hours))
+            if err:
+                await message.reply_text(f"❌ ذخیره نشد:\n{err}", reply_markup=hours_kb())
+                return
+            PENDING_ITEM_MODE.pop(user_id, None)
+            await message.reply_text(
+                f"ثبت شد ✅ «{item['title']}» به مدت {hours} ساعت در جوین اجباری فعال است "
+                "و بعد از آن خودکار کنار می‌رود.",
+                reply_markup=_admin_kb(),
+            )
+            return
 
     # حالت: ثبت گروه
     if user_id in PENDING_GROUP_SET:
@@ -1987,12 +2095,7 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
                 return
             added = await get_item_by_chat_id(str(chat_full.id))
             if added:
-                PENDING_ITEM_QUOTA[user_id] = (added["id"], True)
-                await message.reply_text(
-                    f"{KIND_LABEL[kind]} «{chat_full.title}» با موفقیت اضافه شد ✅\n\n"
-                    + QUOTA_PROMPT.format(title=html.escape(chat_full.title)),
-                    parse_mode=ParseMode.HTML,
-                )
+                await ask_item_mode(message, user_id, added["id"], chat_full.title)
             else:
                 await message.reply_text(
                     f"{KIND_LABEL[kind]} «{chat_full.title}» با موفقیت اضافه شد ✅", reply_markup=CHANNELS_MENU
@@ -2095,14 +2198,7 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
             return
         added = await get_item_by_chat_id(username)
         if added:
-            PENDING_ITEM_QUOTA[user_id] = (added["id"], True)
-            await message.reply_text(
-                f"ربات «{title}» اضافه شد ✅\n"
-                f"لینک استارت: {deep_link}\n\n"
-                + QUOTA_PROMPT.format(title=html.escape(title)),
-                parse_mode=ParseMode.HTML,
-                disable_web_page_preview=True,
-            )
+            await ask_item_mode(message, user_id, added["id"], title, extra=f"لینک استارت: {deep_link}\n\n")
         else:
             await message.reply_text(
                 f"ربات «{title}» اضافه شد ✅\nلینک استارت: {deep_link}",
@@ -2119,6 +2215,9 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
             await message.reply_text(
                 "عدد نامعتبر است. یک عدد صحیح بفرستید (مثلاً 200)، یا 0 برای نامحدود."
             )
+            return
+        if just_added and limit == 0:
+            await message.reply_text("برای حالت ممبری یک عدد بزرگ‌تر از 0 بفرستید (مثلاً 100).")
             return
         PENDING_ITEM_QUOTA.pop(user_id, None)
         item = await get_item(item_id)
@@ -2149,10 +2248,7 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
             else f"تعرفه ثبت شد ✅ بعد از ورود {limit:,} کاربر جدید، «{item['title']}» خودکار از جوین اجباری برداشته می‌شود."
         )
         if just_added and item:
-            await message.reply_text(
-                f"{note}\n\nهمین حالا فعال شود یا برایش زمان هم تنظیم کنید؟",
-                reply_markup=build_schedule_keyboard(item["id"]),
-            )
+            await message.reply_text(f"{note}\nهم‌اکنون در جوین اجباری فعال است.", reply_markup=_admin_kb())
         else:
             count = await fetch_member_count(context.bot, item) if item else None
             await message.reply_text(
