@@ -1840,16 +1840,18 @@ QUOTA_PROMPT = (
 
 BTN_MODE_MEMBER = "👥 ممبری"
 BTN_MODE_HOURLY = "⏰ ساعتی"
+BTN_HOURS_6 = "🕕 ۶ ساعته"
+BTN_HOURS_12 = "🕛 ۱۲ ساعته"
 BTN_HOURS_24 = "🕐 ۲۴ ساعته"
 BTN_HOURS_48 = "🕑 ۴۸ ساعته"
 BTN_MODE_BACK = "🔙 بازگشت"
-HOURS_BY_BUTTON = {BTN_HOURS_24: 24, BTN_HOURS_48: 48}
+HOURS_BY_BUTTON = {BTN_HOURS_6: 6, BTN_HOURS_12: 12, BTN_HOURS_24: 24, BTN_HOURS_48: 48}
 
 MODE_PROMPT = (
     "«<b>{title}</b>» اضافه شد ✅\n\n"
     "نوع جوین اجباری را انتخاب کنید:\n"
     "• <b>ممبری</b>: بعد از ورود تعداد مشخصی کاربر تمام می‌شود.\n"
-    "• <b>ساعتی</b>: بعد از ۲۴ یا ۴۸ ساعت تمام می‌شود."
+    "• <b>ساعتی</b>: بعد از ۶، ۱۲، ۲۴ یا ۴۸ ساعت تمام می‌شود."
 )
 
 
@@ -1868,6 +1870,7 @@ def mode_kb() -> ReplyKeyboardMarkup:
 def hours_kb() -> ReplyKeyboardMarkup:
     return ReplyKeyboardMarkup(
         [
+            [KeyboardButton(BTN_HOURS_6, style="success"), KeyboardButton(BTN_HOURS_12, style="success")],
             [KeyboardButton(BTN_HOURS_24, style="success"), KeyboardButton(BTN_HOURS_48, style="success")],
             [KeyboardButton(BTN_MODE_BACK)],
         ],
@@ -1996,7 +1999,7 @@ async def owner_private_message(update: Update, context: ContextTypes.DEFAULT_TY
         if step == "hours":
             hours = HOURS_BY_BUTTON.get(text)
             if hours is None:
-                await message.reply_text("یکی از دکمه‌های ۲۴ ساعته یا ۴۸ ساعته را بزنید.", reply_markup=hours_kb())
+                await message.reply_text("یکی از دکمه‌های ۶، ۱۲، ۲۴ یا ۴۸ ساعته را بزنید.", reply_markup=hours_kb())
                 return
             err = await set_item_expiry(item_id, datetime.now(timezone.utc) + timedelta(hours=hours))
             if err:
