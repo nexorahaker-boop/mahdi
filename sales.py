@@ -165,7 +165,8 @@ def fmt_money(amount: int) -> str:
 
 
 def fmt_card(number: str) -> str:
-    return " ".join(number[i:i + 4] for i in range(0, len(number), 4))
+    """شماره کارت چسبیده (بدون فاصله) تا در متن راست‌به‌چپ برعکس نشود؛ داخل <code> با یک لمس کپی می‌شود."""
+    return re.sub(r"\D", "", norm_digits(number or ""))
 
 
 def e(text) -> str:
